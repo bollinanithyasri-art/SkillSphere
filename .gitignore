@@ -1,0 +1,4 @@
+node_modules/
+.env
+skillsphere.db
+models/createAdmin.js
