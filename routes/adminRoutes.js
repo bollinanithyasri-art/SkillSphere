@@ -1,450 +1,544 @@
-
 const express = require('express');
-const router = express.Router();
+const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
+const fs = require('fs');
+const path = require('path');
 
-const { db } = require('../config/database');
+const router = express.Router();
 
 const authenticateUser = require('../middleware/authMiddleware');
 const authorizeRole = require('../middleware/authorizeRole');
 
-// ==========================================
-// GET: Admin views all registered users
-// ==========================================
-router.get('/users', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const sql = `
-        SELECT id, name, email, role, created_at
-        FROM users
-        ORDER BY id DESC
-    `;
+const User = require('../models/userModel');
+const Course = require('../models/courseModel');
+const Enrollment = require('../models/enrollmentModel');
+const Lesson = require('../models/lessonModel');
+const Progress = require('../models/progressModel');
+const Resource = require('../models/resourceModel');
+const Feedback = require('../models/feedbackModel');
+const PlatformSetting = require('../models/platformModel');
 
-    db.all(sql, [], (err, users) => {
-        if (err) {
-            return res.status(500).json({
-                message: 'Failed to retrieve users',
-                error: err.message
-            });
-        }
+router.use(authenticateUser, authorizeRole('Admin'));
 
-        res.status(200).json({
+async function findDocument(Model, id) {
+    if (mongoose.isValidObjectId(id)) {
+        const document = await Model.findById(id);
+        if (document) return document;
+    }
+
+    if (/^\d+$/.test(id)) {
+        return Model.findOne({ legacyId: Number(id) });
+    }
+
+    return null;
+}
+
+function publicUser(user) {
+    return {
+        id: user.legacyId ?? user._id.toString(),
+        mongo_id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        created_at: user.createdAt
+    };
+}
+
+// GET: All users
+router.get('/users', async (req, res) => {
+    try {
+        const users = await User.find()
+            .sort({ createdAt: -1 })
+            .lean();
+
+        res.json({
             message: 'Users retrieved successfully',
             total_users: users.length,
-            users
+            users: users.map(publicUser)
         });
-    });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to retrieve users' });
+    }
 });
 
-// ==========================================
-// GET: Admin views all courses
-// ==========================================
-router.get('/courses', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const sql = `
-        SELECT
-            courses.id,
-            courses.title,
-            courses.instructor,
-            courses.category,
-            courses.duration,
-            courses.instructor_id,
-            users.name AS instructor_name
-        FROM courses
-        LEFT JOIN users ON courses.instructor_id = users.id
-        ORDER BY courses.id DESC
-    `;
+// POST: Create user (Admin)
+router.post('/users', async (req, res) => {
+    try {
+        const { name, email, password, role } = req.body;
 
-    db.all(sql, [], (err, courses) => {
-        if (err) {
-            return res.status(500).json({
-                message: 'Failed to retrieve courses',
-                error: err.message
-            });
+        if (
+            typeof name !== 'string' ||
+            name.trim().length < 2 ||
+            name.trim().length > 50
+        ) {
+            return res.status(400).json({ message: 'Name must contain 2 to 50 characters' });
         }
 
-        res.status(200).json({
+        if (
+            typeof email !== 'string' ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+        ) {
+            return res.status(400).json({ message: 'Please provide a valid email address' });
+        }
+
+        if (
+            typeof password !== 'string' ||
+            password.length < 8 ||
+            password.length > 72
+        ) {
+            return res.status(400).json({ message: 'Password must contain 8 to 72 characters' });
+        }
+
+        const cleanRole = typeof role === 'string' ? role.trim() : 'Student';
+        if (!['Student', 'Instructor', 'Admin'].includes(cleanRole)) {
+            return res.status(400).json({ message: 'Invalid role' });
+        }
+
+        const cleanEmail = email.trim().toLowerCase();
+        const existing = await User.findOne({ email: cleanEmail });
+        if (existing) {
+            return res.status(409).json({ message: 'Email is already registered' });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 10);
+        const user = await User.create({
+            name: name.trim(),
+            email: cleanEmail,
+            password: hashedPassword,
+            role: cleanRole
+        });
+
+        res.status(201).json({
+            message: 'User created successfully',
+            user: publicUser(user)
+        });
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({ message: 'Email is already registered' });
+        }
+        console.error(error);
+        res.status(500).json({ message: 'Failed to create user' });
+    }
+});
+
+// GET: All courses with counts
+router.get('/courses', async (req, res) => {
+    try {
+        const courses = await Course.find()
+            .populate('instructorId', 'name email')
+            .sort({ _id: -1 })
+            .lean();
+
+        const courseIds = courses.map(c => c._id);
+        const [lessonCounts, resourceCounts, enrollmentCounts] = await Promise.all([
+            Lesson.aggregate([
+                { $match: { courseId: { $in: courseIds } } },
+                { $group: { _id: '$courseId', count: { $sum: 1 } } }
+            ]),
+            Resource.aggregate([
+                { $match: { courseId: { $in: courseIds } } },
+                { $group: { _id: '$courseId', count: { $sum: 1 } } }
+            ]),
+            Enrollment.aggregate([
+                { $match: { courseId: { $in: courseIds } } },
+                { $group: { _id: '$courseId', count: { $sum: 1 } } }
+            ])
+        ]);
+
+        const toMap = rows => new Map(rows.map(r => [r._id.toString(), r.count]));
+        const lessonMap = toMap(lessonCounts);
+        const resourceMap = toMap(resourceCounts);
+        const enrollmentMap = toMap(enrollmentCounts);
+
+        res.json({
             message: 'Courses retrieved successfully',
             total_courses: courses.length,
-            courses
+            courses: courses.map(course => {
+                const mongoId = course._id.toString();
+                return {
+                    id: course.legacyId ?? mongoId,
+                    mongo_id: mongoId,
+                    title: course.title,
+                    instructor: course.instructor,
+                    category: course.category,
+                    duration: course.duration,
+                    instructor_id: course.instructorId?._id?.toString() ?? null,
+                    instructor_name: course.instructor || course.instructorId?.name,
+                    lesson_count: lessonMap.get(mongoId) || 0,
+                    resource_count: resourceMap.get(mongoId) || 0,
+                    enrollment_count: enrollmentMap.get(mongoId) || 0
+                };
+            })
         });
-    });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to retrieve courses' });
+    }
 });
 
-// ==========================================
-// GET: Admin views one course by ID
-// ==========================================
-router.get('/courses/:courseId', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const courseId = Number(req.params.courseId);
+// GET: All enrollments with student, course, and progress info
+router.get('/enrollments', async (req, res) => {
+    try {
+        const enrollments = await Enrollment.find()
+            .populate('studentId', 'name email role')
+            .populate('courseId', 'title category instructor duration')
+            .sort({ enrolledAt: -1 })
+            .lean();
 
-    if (!Number.isInteger(courseId) || courseId <= 0) {
-        return res.status(400).json({
-            message: 'Invalid course ID'
+        const valid = enrollments.filter(e => e.studentId && e.courseId);
+
+        res.json({
+            message: 'Enrollments retrieved successfully',
+            total_enrollments: valid.length,
+            enrollments: valid.map(item => ({
+                id: item._id.toString(),
+                enrolled_at: item.enrolledAt,
+                student_id: item.studentId._id.toString(),
+                student_name: item.studentId.name,
+                student_email: item.studentId.email,
+                course_id: item.courseId._id.toString(),
+                course_title: item.courseId.title,
+                course_category: item.courseId.category,
+                course_instructor: item.courseId.instructor
+            }))
         });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to retrieve enrollments' });
     }
+});
 
-    const sql = `
-        SELECT
-            courses.id,
-            courses.title,
-            courses.instructor,
-            courses.category,
-            courses.duration,
-            courses.instructor_id,
-            users.name AS instructor_name
-        FROM courses
-        LEFT JOIN users ON courses.instructor_id = users.id
-        WHERE courses.id = ?
-    `;
+// GET: Platform settings
+router.get('/platform', async (req, res) => {
+    try {
+        const setting = await PlatformSetting.findOne({ key: 'default' }).lean();
+        res.json({
+            platform: {
+                projectName: setting?.projectName || 'SkillSphere',
+                tagline: setting?.tagline || 'Learn, Grow and Succeed',
+                description: setting?.description || 'Online Learning Platform connecting students and instructors with structured courses, lessons, and downloadable resources.',
+                supportEmail: setting?.supportEmail || 'support@skillsphere.edu',
+                announcement: setting?.announcement || '',
+                allowStudentRegistration: setting?.allowStudentRegistration ?? true,
+                updatedAt: setting?.updatedAt || null
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to retrieve platform settings' });
+    }
+});
 
-    db.get(sql, [courseId], (err, course) => {
-        if (err) {
-            return res.status(500).json({
-                message: 'Failed to retrieve course',
-                error: err.message
-            });
+// PUT: Update platform settings
+router.put('/platform', async (req, res) => {
+    try {
+        const {
+            projectName,
+            tagline,
+            description,
+            supportEmail,
+            announcement,
+            allowStudentRegistration
+        } = req.body;
+
+        if (typeof projectName !== 'string' || !projectName.trim()) {
+            return res.status(400).json({ message: 'Platform name is required' });
         }
+
+        if (
+            typeof supportEmail === 'string' &&
+            supportEmail.trim() &&
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(supportEmail.trim())
+        ) {
+            return res.status(400).json({ message: 'Please provide a valid support email' });
+        }
+
+        const setting = await PlatformSetting.findOneAndUpdate(
+            { key: 'default' },
+            {
+                key: 'default',
+                projectName: projectName.trim(),
+                tagline: typeof tagline === 'string' ? tagline.trim() : '',
+                description: typeof description === 'string' ? description.trim() : '',
+                supportEmail: typeof supportEmail === 'string' ? supportEmail.trim() : '',
+                announcement: typeof announcement === 'string' ? announcement.trim() : '',
+                allowStudentRegistration: Boolean(allowStudentRegistration),
+                updatedAt: new Date()
+            },
+            { new: true, upsert: true, runValidators: true }
+        );
+
+        res.json({
+            message: 'Platform settings updated successfully',
+            platform: {
+                projectName: setting.projectName,
+                tagline: setting.tagline,
+                description: setting.description,
+                supportEmail: setting.supportEmail,
+                announcement: setting.announcement,
+                allowStudentRegistration: setting.allowStudentRegistration,
+                updatedAt: setting.updatedAt
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to update platform settings' });
+    }
+});
+
+// GET: One course
+router.get('/courses/:courseId', async (req, res) => {
+    try {
+        const course = await findDocument(Course, req.params.courseId);
 
         if (!course) {
-            return res.status(404).json({
-                message: 'Course not found'
-            });
+            return res.status(404).json({ message: 'Course not found' });
         }
 
-        res.status(200).json({
+        const instructor = course.instructorId
+            ? await User.findById(course.instructorId).select('name email')
+            : null;
+
+        res.json({
             message: 'Course retrieved successfully',
-            course
+            course: {
+                id: course.legacyId ?? course._id.toString(),
+                mongo_id: course._id.toString(),
+                title: course.title,
+                instructor: course.instructor,
+                category: course.category,
+                duration: course.duration,
+                instructor_id: course.instructorId?.toString() ?? null,
+                instructor_name: instructor?.name ?? course.instructor
+            }
         });
-    });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to retrieve course' });
+    }
 });
 
-// ==========================================
-// DELETE: Admin deletes any course
-// ==========================================
-router.delete('/courses/:courseId', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const courseId = Number(req.params.courseId);
+// DELETE: Course and related records
+router.delete('/courses/:courseId', async (req, res) => {
+    try {
+        const course = await findDocument(Course, req.params.courseId);
 
-    if (!Number.isInteger(courseId) || courseId <= 0) {
-        return res.status(400).json({
-            message: 'Invalid course ID'
-        });
-    }
-
-    db.serialize(() => {
-        db.run('BEGIN TRANSACTION', (beginErr) => {
-            if (beginErr) {
-                return res.status(500).json({
-                    message: 'Could not start deletion transaction',
-                    error: beginErr.message
-                });
-            }
-
-            db.get('SELECT id FROM courses WHERE id = ?', [courseId], (err, course) => {
-                if (err) return rollback(err);
-
-                if (!course) return rollback(null, true);
-
-                db.run(
-                    `DELETE FROM progress
-                     WHERE lesson_id IN (
-                         SELECT id FROM lessons WHERE course_id = ?
-                     )`,
-                    [courseId],
-                    (err) => {
-                        if (err) return rollback(err);
-
-                        db.run('DELETE FROM enrollments WHERE course_id = ?', [courseId], (err) => {
-                            if (err) return rollback(err);
-
-                            db.run('DELETE FROM resources WHERE course_id = ?', [courseId], (err) => {
-                                if (err) return rollback(err);
-
-                                db.run('DELETE FROM lessons WHERE course_id = ?', [courseId], (err) => {
-                                    if (err) return rollback(err);
-
-                                    db.run('DELETE FROM courses WHERE id = ?', [courseId], (err) => {
-                                        if (err) return rollback(err);
-
-                                        db.run('COMMIT', (commitErr) => {
-                                            if (commitErr) {
-                                                return res.status(500).json({
-                                                    message: 'Failed to commit deletion',
-                                                    error: commitErr.message
-                                                });
-                                            }
-
-                                            res.status(200).json({
-                                                message: 'Course and related records deleted successfully',
-                                                deleted_course_id: courseId
-                                            });
-                                        });
-                                    });
-                                });
-                            });
-                        });
-                    }
-                );
-            });
-        });
-
-        function rollback(err, notFound = false) {
-            db.run('ROLLBACK', () => {
-                if (notFound) {
-                    return res.status(404).json({
-                        message: 'Course not found'
-                    });
-                }
-
-                return res.status(500).json({
-                    message: 'Failed to delete course',
-                    error: err ? err.message : 'Unknown database error'
-                });
-            });
+        if (!course) {
+            return res.status(404).json({ message: 'Course not found' });
         }
-    });
-});
 
-// ==========================================
-// DELETE: Admin deletes a user
-// ==========================================
-router.delete('/users/:userId', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const userId = Number(req.params.userId);
+        const lessons = await Lesson.find({ courseId: course._id }).select('_id');
+        const lessonIds = lessons.map(item => item._id);
 
-    if (!Number.isInteger(userId) || userId <= 0) {
-        return res.status(400).json({
-            message: 'Invalid user ID'
+        const resources = await Resource.find({ courseId: course._id });
+        const files = resources.map(item => item.filePath);
+
+        await Progress.deleteMany({
+            $or: [
+                { lessonId: { $in: lessonIds } },
+                { courseId: course._id }
+            ]
         });
-    }
 
-    db.get(
-        'SELECT id, name, role FROM users WHERE id = ?',
-        [userId],
-        (err, user) => {
-            if (err) {
-                return res.status(500).json({
-                    message: 'Failed to retrieve user',
-                    error: err.message
-                });
-            }
+        await Enrollment.deleteMany({ courseId: course._id });
+        await Resource.deleteMany({ courseId: course._id });
+        await Feedback.deleteMany({ courseId: course._id });
+        await Lesson.deleteMany({ courseId: course._id });
+        await Course.deleteOne({ _id: course._id });
 
-            if (!user) {
-                return res.status(404).json({
-                    message: 'User not found'
-                });
-            }
-
-            if (user.role === 'Admin') {
-                return res.status(403).json({
-                    message: 'Admin accounts cannot be deleted'
-                });
-            }
-
-            if (user.role === 'Instructor') {
-                return db.get(
-                    'SELECT COUNT(*) AS total FROM courses WHERE instructor_id = ?',
-                    [userId],
-                    (courseErr, result) => {
-                        if (courseErr) {
-                            return res.status(500).json({
-                                message: 'Failed to check instructor courses',
-                                error: courseErr.message
-                            });
-                        }
-
-                        if (result.total > 0) {
-                            return res.status(409).json({
-                                message: 'Cannot delete instructor while they own courses. Delete or reassign their courses first.'
-                            });
-                        }
-
-                        deleteUser();
-                    }
-                );
-            }
-
-            deleteUser();
-
-            function deleteUser() {
-                db.run(
-                    'DELETE FROM users WHERE id = ?',
-                    [userId],
-                    function(deleteErr) {
-                        if (deleteErr) {
-                            return res.status(500).json({
-                                message: 'Failed to delete user',
-                                error: deleteErr.message
-                            });
-                        }
-
-                        res.status(200).json({
-                            message: 'User deleted successfully',
-                            deleted_user: {
-                                id: user.id,
-                                name: user.name,
-                                role: user.role
-                            }
-                        });
-                    }
-                );
-            }
-        }
-    );
-});
-
-// ==========================================
-// PUT: Admin updates user details
-// ==========================================
-router.put('/users/:userId', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const userId = Number(req.params.userId);
-    const { name, email, role } = req.body;
-
-    if (!Number.isInteger(userId) || userId <= 0) {
-        return res.status(400).json({
-            message: 'Invalid user ID'
-        });
-    }
-
-    if (
-        typeof name !== 'string' ||
-        typeof email !== 'string' ||
-        typeof role !== 'string' ||
-        !name.trim() ||
-        !email.trim() ||
-        !role.trim()
-    ) {
-        return res.status(400).json({
-            message: 'Name, email and role are required'
-        });
-    }
-
-    const cleanName = name.trim();
-    const cleanEmail = email.trim();
-    const cleanRole = role.trim();
-
-    const allowedRoles = ['Student', 'Instructor', 'Admin'];
-
-    if (!allowedRoles.includes(cleanRole)) {
-        return res.status(400).json({
-            message: 'Invalid role. Allowed roles are Student, Instructor, Admin'
-        });
-    }
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        return res.status(400).json({
-            message: 'Invalid email address'
-        });
-    }
-
-    db.get(
-        'SELECT id, name, email, role FROM users WHERE id = ?',
-        [userId],
-        (err, user) => {
-            if (err) {
-                return res.status(500).json({
-                    message: 'Failed to retrieve user',
-                    error: err.message
-                });
-            }
-
-            if (!user) {
-                return res.status(404).json({
-                    message: 'User not found'
-                });
-            }
-
-            if (user.role === 'Admin' && cleanRole !== 'Admin') {
-                return res.status(403).json({
-                    message: 'Admin role cannot be changed'
-                });
-            }
-
-            db.get(
-                'SELECT id FROM users WHERE email = ? AND id != ?',
-                [cleanEmail, userId],
-                (emailErr, existingUser) => {
-                    if (emailErr) {
-                        return res.status(500).json({
-                            message: 'Failed to check email',
-                            error: emailErr.message
-                        });
-                    }
-
-                    if (existingUser) {
-                        return res.status(409).json({
-                            message: 'Email already exists'
-                        });
-                    }
-
-                    db.run(
-                        `UPDATE users
-                         SET name = ?, email = ?, role = ?
-                         WHERE id = ?`,
-                        [cleanName, cleanEmail, cleanRole, userId],
-                        function(updateErr) {
-                            if (updateErr) {
-                                return res.status(500).json({
-                                    message: 'Failed to update user',
-                                    error: updateErr.message
-                                });
-                            }
-
-                            res.status(200).json({
-                                message: 'User updated successfully',
-                                updated_user: {
-                                    id: userId,
-                                    name: cleanName,
-                                    email: cleanEmail,
-                                    role: cleanRole
-                                }
-                            });
-                        }
-                    );
-                }
+        for (const file of files) {
+            const filePath = path.join(
+                __dirname, '..', 'uploads', path.basename(file)
             );
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
         }
-    );
+
+        res.json({
+            message: 'Course and related records deleted successfully',
+            deleted_course_id: course.legacyId ?? course._id.toString()
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to delete course' });
+    }
 });
 
-// ==========================================
-// GET: Admin dashboard statistics
-// ==========================================
-router.get('/dashboard', authenticateUser, authorizeRole('Admin'), (req, res) => {
-    const queries = [
-        ['total_users', 'SELECT COUNT(*) AS count FROM users'],
-        ["total_students", "SELECT COUNT(*) AS count FROM users WHERE role = 'Student'"],
-        ["total_instructors", "SELECT COUNT(*) AS count FROM users WHERE role = 'Instructor'"],
-        ['total_admins', "SELECT COUNT(*) AS count FROM users WHERE role = 'Admin'"],
-        ['total_courses', 'SELECT COUNT(*) AS count FROM courses'],
-        ['total_enrollments', 'SELECT COUNT(*) AS count FROM enrollments'],
-        ['total_lessons', 'SELECT COUNT(*) AS count FROM lessons'],
-        ['total_resources', 'SELECT COUNT(*) AS count FROM resources']
-    ];
+// DELETE: User
+router.delete('/users/:userId', async (req, res) => {
+    try {
+        const user = await findDocument(User, req.params.userId);
 
-    const statistics = {};
-    let completedQueries = 0;
+        if (!user) {
+            return res.status(404).json({ message: 'User not found' });
+        }
 
-    queries.forEach(([key, sql]) => {
-        db.get(sql, [], (err, result) => {
-            if (err) {
-                if (!res.headersSent) {
-                    return res.status(500).json({
-                        message: 'Failed to retrieve dashboard statistics',
-                        error: err.message
-                    });
-                }
-                return;
-            }
+        if (user.role === 'Admin') {
+            return res.status(403).json({
+                message: 'Admin accounts cannot be deleted'
+            });
+        }
 
-            statistics[key] = result.count;
-            completedQueries++;
+        if (user.role === 'Instructor') {
+            const courseCount = await Course.countDocuments({
+                instructorId: user._id
+            });
 
-            if (completedQueries === queries.length) {
-                res.status(200).json({
-                    message: 'Admin dashboard statistics retrieved successfully',
-                    statistics
+            if (courseCount > 0) {
+                return res.status(409).json({
+                    message: 'Cannot delete instructor while they own courses. Delete or reassign their courses first.'
                 });
             }
+        }
+
+        const lessons = await Lesson.find({
+            courseId: {
+                $in: await Course.find({ instructorId: user._id }).distinct('_id')
+            }
+        }).select('_id');
+
+        await Progress.deleteMany({
+            $or: [
+                { studentId: user._id },
+                { lessonId: { $in: lessons.map(item => item._id) } }
+            ]
         });
-    });
+
+        await Enrollment.deleteMany({ studentId: user._id });
+        await User.deleteOne({ _id: user._id });
+
+        res.json({
+            message: 'User deleted successfully',
+            deleted_user: {
+                id: user.legacyId ?? user._id.toString(),
+                name: user.name,
+                role: user.role
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: 'Failed to delete user' });
+    }
 });
 
-// ==========================================
-// Export router
-// ==========================================
+// PUT: Update user
+router.put('/users/:userId', async (req, res) => {
+    try {
+        const { name, email, role } = req.body;
+
+        if (
+            typeof name !== 'string' ||
+            typeof email !== 'string' ||
+            typeof role !== 'string' ||
+            !name.trim() ||
+            !email.trim()
+        ) {
+            return res.status(400).json({
+                message: 'Name, email and role are required'
+            });
+        }
+
+        const cleanName = name.trim();
+        const cleanEmail = email.trim().toLowerCase();
+        const cleanRole = role.trim();
+
+        if (!['Student', 'Instructor', 'Admin'].includes(cleanRole)) {
+            return res.status(400).json({ message: 'Invalid role' });
+        }
+
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+            return res.status(400).json({ message: 'Invalid email address' });
+        }
+
+        const user = await findDocument(User, req.params.userId);
+
+        if (!user) {
+            return res.status(404).json({ message: 'User not found' });
+        }
+
+        if (user.role === 'Admin' && cleanRole !== 'Admin') {
+            return res.status(403).json({
+                message: 'Admin role cannot be changed'
+            });
+        }
+
+        const existing = await User.findOne({
+            email: cleanEmail,
+            _id: { $ne: user._id }
+        });
+
+        if (existing) {
+            return res.status(409).json({ message: 'Email already exists' });
+        }
+
+        user.name = cleanName;
+        user.email = cleanEmail;
+        user.role = cleanRole;
+
+        await user.save();
+
+        res.json({
+            message: 'User updated successfully',
+            updated_user: {
+                id: user.legacyId ?? user._id.toString(),
+                name: user.name,
+                email: user.email,
+                role: user.role
+            }
+        });
+    } catch (error) {
+        console.error(error);
+
+        if (error.code === 11000) {
+            return res.status(409).json({ message: 'Email already exists' });
+        }
+
+        res.status(500).json({ message: 'Failed to update user' });
+    }
+});
+
+// GET: Dashboard statistics
+router.get('/dashboard', async (req, res) => {
+    try {
+        const [
+            total_users,
+            total_students,
+            total_instructors,
+            total_admins,
+            total_courses,
+            total_enrollments,
+            total_lessons,
+            total_resources
+        ] = await Promise.all([
+            User.countDocuments(),
+            User.countDocuments({ role: 'Student' }),
+            User.countDocuments({ role: 'Instructor' }),
+            User.countDocuments({ role: 'Admin' }),
+            Course.countDocuments(),
+            Enrollment.countDocuments(),
+            Lesson.countDocuments(),
+            Resource.countDocuments()
+        ]);
+
+        res.json({
+            message: 'Admin dashboard statistics retrieved successfully',
+            statistics: {
+                total_users,
+                total_students,
+                total_instructors,
+                total_admins,
+                total_courses,
+                total_enrollments,
+                total_lessons,
+                total_resources
+            }
+        });
+    } catch (error) {
+        console.error(error);
+        res.status(500).json({
+            message: 'Failed to retrieve dashboard statistics'
+        });
+    }
+});
+
 module.exports = router;

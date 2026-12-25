@@ -1,72 +1,67 @@
-
-const express = require('express');
-
+﻿const express = require('express');
 const router = express.Router();
 
 const authenticateUser = require('../middleware/authMiddleware');
 const authorizeRole = require('../middleware/authorizeRole');
-const userModel = require('../models/userModel');
+const User = require('../models/userModel');
 
-// GET - View logged-in user's profile
 router.get('/me', authenticateUser, async (req, res) => {
-
     try {
-        const user = await userModel.getUserById(req.user.id);
+        const user = await User.findById(req.user.id)
+            .select('-password')
+            .lean();
 
         if (!user) {
-            return res.status(404).json({
-                message: 'User not found'
-            });
+            return res.status(404).json({ message: 'User not found' });
         }
 
-        res.status(200).json({
+        res.json({
             message: 'Profile fetched successfully',
-            user: user
+            user: {
+                id: user.legacyId ?? user._id.toString(),
+                mongo_id: user._id.toString(),
+                name: user.name,
+                email: user.email,
+                role: user.role,
+                created_at: user.createdAt
+            }
         });
-
     } catch (error) {
-        res.status(500).json({
-            message: 'Error fetching profile'
-        });
+        console.error(error);
+        res.status(500).json({ message: 'Error fetching profile' });
     }
 });
 
-// GET - Student only
 router.get(
     '/student-dashboard',
     authenticateUser,
     authorizeRole('Student'),
     (req, res) => {
-
-        res.status(200).json({
+        res.json({
             message: 'Welcome to Student Dashboard',
             role: req.user.role
         });
     }
 );
 
-// GET - Instructor only
 router.get(
     '/instructor-dashboard',
     authenticateUser,
     authorizeRole('Instructor'),
     (req, res) => {
-
-        res.status(200).json({
+        res.json({
             message: 'Welcome to Instructor Dashboard',
             role: req.user.role
         });
     }
 );
 
-// GET - Admin only
 router.get(
     '/admin-dashboard',
     authenticateUser,
     authorizeRole('Admin'),
     (req, res) => {
-
-        res.status(200).json({
+        res.json({
             message: 'Welcome to Admin Dashboard',
             role: req.user.role
         });

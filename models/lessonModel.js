@@ -1,64 +1,59 @@
 
-const { db } = require('../config/database');
+const mongoose = require('mongoose');
 
-// Add a new lesson to a course
-function addLesson(lesson) {
-    return new Promise((resolve, reject) => {
-        const sql = `
-            INSERT INTO lessons
-            (course_id, title, description, lesson_order)
-            VALUES (?, ?, ?, ?)
-        `;
+const lessonSchema = new mongoose.Schema({
+    legacyId: {
+        type: Number,
+        unique: true,
+        sparse: true
+    },
+    courseId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Course',
+        required: true
+    },
+    title: {
+        type: String,
+        required: true
+    },
+    description: {
+        type: String,
+        default: ''
+    },
+    lessonOrder: {
+        type: Number,
+        required: true
+    },
+    content: {
+        type: String,
+        default: ''
+    },
+    quiz: [{
+        question: {
+            type: String,
+            required: true
+        },
+        options: [{
+            type: String,
+            required: true
+        }],
+        correctIndex: {
+            type: Number,
+            required: true
+        },
+        explanation: {
+            type: String,
+            default: ''
+        }
+    }]
+}, {
+    collection: 'lessons',
+    versionKey: false
+});
 
-        db.run(
-            sql,
-            [
-                lesson.course_id,
-                lesson.title,
-                lesson.description,
-                lesson.lesson_order
-            ],
-            function(err) {
-                if (err) return reject(err);
-                resolve(this.lastID);
-            }
-        );
-    });
-}
+lessonSchema.index(
+    { courseId: 1, lessonOrder: 1 },
+    { unique: true }
+);
 
-// Get all lessons in a course
-function getLessonsByCourse(courseId) {
-    return new Promise((resolve, reject) => {
-        const sql = `
-            SELECT *
-            FROM lessons
-            WHERE course_id = ?
-            ORDER BY lesson_order ASC
-        `;
-
-        db.all(sql, [courseId], (err, rows) => {
-            if (err) return reject(err);
-            resolve(rows);
-        });
-    });
-}
-
-// Get one lesson by ID
-function getLessonById(lessonId) {
-    return new Promise((resolve, reject) => {
-        db.get(
-            'SELECT * FROM lessons WHERE id = ?',
-            [lessonId],
-            (err, row) => {
-                if (err) return reject(err);
-                resolve(row);
-            }
-        );
-    });
-}
-
-module.exports = {
-    addLesson,
-    getLessonsByCourse,
-    getLessonById
-};
+module.exports = mongoose.model('Lesson', lessonSchema);

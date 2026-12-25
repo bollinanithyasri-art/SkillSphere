@@ -3,20 +3,67 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
+const User = require('../models/userModel');
+const PlatformSetting = require('../models/platformModel');
+
 const router = express.Router();
 
-const userModel = require('../models/userModel');
-const validateUser = require('../middleware/validateUser');
-
-// POST - Register a new user
-router.post('/register', validateUser, async (req, res) => {
-
+// ==========================================
+// POST: Register a new Student
+// ==========================================
+router.post('/register', async (req, res) => {
     try {
-        const { name, email, password, role } = req.body;
+        const setting = await PlatformSetting.findOne({ key: 'default' }).lean();
+        if (setting && setting.allowStudentRegistration === false) {
+            return res.status(403).json({
+                message: 'New student registration is currently paused by the administrator.'
+            });
+        }
 
-        const existingUser = await userModel.getUserByEmail(
-            email.trim().toLowerCase()
-        );
+        const { name, email, password } = req.body;
+
+        if (
+            typeof name !== 'string' ||
+            name.trim().length < 2 ||
+            name.trim().length > 50
+        ) {
+            return res.status(400).json({
+                message: 'Name must contain 2 to 50 characters'
+            });
+        }
+
+        if (
+            typeof email !== 'string' ||
+            email.trim().length > 254 ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())
+        ) {
+            return res.status(400).json({
+                message: 'Please provide a valid email address'
+            });
+        }
+
+        if (
+            typeof password !== 'string' ||
+            password.length < 8 ||
+            password.length > 72
+        ) {
+            return res.status(400).json({
+                message: 'Password must contain 8 to 72 characters'
+            });
+        }
+
+        if (req.body.role && req.body.role !== 'Student') {
+            return res.status(403).json({
+                message: 'Only Student registration is allowed. Contact Admin for other roles.'
+            });
+        }
+
+        const cleanName = name.trim();
+        const cleanEmail = email.trim().toLowerCase();
+
+        const existingUser = await User.findOne({
+            email: cleanEmail
+        });
 
         if (existingUser) {
             return res.status(409).json({
@@ -24,27 +71,34 @@ router.post('/register', validateUser, async (req, res) => {
             });
         }
 
-        // Hash password
         const hashedPassword = await bcrypt.hash(password, 10);
 
-        const newUser = {
-            name: name.trim(),
-            email: email.trim().toLowerCase(),
+        const newUser = await User.create({
+            name: cleanName,
+            email: cleanEmail,
             password: hashedPassword,
-            role: role
-        };
-
-        const userId = await userModel.createUser(newUser);
-
-        const savedUser = await userModel.getUserById(userId);
+            role: 'Student'
+        });
 
         res.status(201).json({
             message: 'User registered successfully',
-            user: savedUser
+            user: {
+                id: newUser._id.toString(),
+                name: newUser.name,
+                email: newUser.email,
+                role: newUser.role,
+                created_at: newUser.createdAt
+            }
         });
 
     } catch (error) {
         console.error('Registration error:', error.message);
+
+        if (error.code === 11000) {
+            return res.status(409).json({
+                message: 'Email is already registered'
+            });
+        }
 
         res.status(500).json({
             message: 'Error registering user'
@@ -52,14 +106,13 @@ router.post('/register', validateUser, async (req, res) => {
     }
 });
 
-
-// POST - Login an existing user
+// ==========================================
+// POST: Login an existing user
+// ==========================================
 router.post('/login', async (req, res) => {
-
     try {
         const { email, password } = req.body;
 
-        // Check required fields
         if (
             typeof email !== 'string' ||
             typeof password !== 'string' ||
@@ -71,10 +124,23 @@ router.post('/login', async (req, res) => {
             });
         }
 
-        // Find user by email
-        const user = await userModel.getUserByEmail(
-            email.trim().toLowerCase()
-        );
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+            return res.status(400).json({
+                message: 'Invalid email address'
+            });
+        }
+
+        if (!process.env.JWT_SECRET) {
+            console.error('JWT_SECRET is missing from environment variables');
+
+            return res.status(500).json({
+                message: 'Server authentication configuration error'
+            });
+        }
+
+        const user = await User.findOne({
+            email: email.trim().toLowerCase()
+        });
 
         if (!user) {
             return res.status(401).json({
@@ -82,7 +148,6 @@ router.post('/login', async (req, res) => {
             });
         }
 
-        // Compare entered password with hashed password
         const isPasswordValid = await bcrypt.compare(
             password,
             user.password
@@ -94,10 +159,9 @@ router.post('/login', async (req, res) => {
             });
         }
 
-        // Create JWT token
         const token = jwt.sign(
             {
-                id: user.id,
+                id: user._id.toString(),
                 role: user.role
             },
             process.env.JWT_SECRET,
@@ -106,13 +170,16 @@ router.post('/login', async (req, res) => {
             }
         );
 
-        // Get user details without password
-        const userDetails = await userModel.getUserById(user.id);
-
         res.status(200).json({
             message: 'Login successful',
-            token: token,
-            user: userDetails
+            token,
+            user: {
+                id: user._id.toString(),
+                name: user.name,
+                email: user.email,
+                role: user.role,
+                created_at: user.createdAt
+            }
         });
 
     } catch (error) {

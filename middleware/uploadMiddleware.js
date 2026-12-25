@@ -46,7 +46,9 @@ function fileFilter(req, file, cb) {
     ) {
         cb(null, true);
     } else {
-        cb(new Error('Only PDF, DOC, DOCX, PPT and PPTX files are allowed'));
+        const error = new Error('Only PDF, DOC, DOCX, PPT and PPTX files are allowed');
+        error.status = 400;
+        cb(error);
     }
 }
 

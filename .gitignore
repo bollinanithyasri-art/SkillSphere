@@ -1,4 +1,15 @@
 node_modules/
 .env
+.env.*
+!.env.example
 skillsphere.db
+skillsphere-before-mongodb.db
 models/createAdmin.js
+
+# Uploaded files (keep local)
+uploads/*
+!uploads/.gitkeep
+
+# Frontend dependencies and build output
+client/node_modules/
+client/dist/

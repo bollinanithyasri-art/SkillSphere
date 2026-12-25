@@ -1,11 +1,9 @@
 
 const jwt = require('jsonwebtoken');
+const User = require('../models/userModel');
 
-// Authentication middleware
-function authenticateUser(req, res, next) {
-
+async function authenticateUser(req, res, next) {
     try {
-        // Get token from request headers
         const authHeader = req.headers.authorization;
 
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -14,25 +12,50 @@ function authenticateUser(req, res, next) {
             });
         }
 
-        // Extract token
         const token = authHeader.split(' ')[1];
 
-        // Verify token
+        if (!process.env.JWT_SECRET) {
+            return res.status(500).json({
+                message: 'Server authentication configuration error'
+            });
+        }
+
         const decoded = jwt.verify(
             token,
             process.env.JWT_SECRET
         );
 
-        // Store user details in request
-        req.user = decoded;
+        const user = await User.findById(decoded.id).select(
+            '_id name email role'
+        );
 
-        // Continue to protected route
+        if (!user) {
+            return res.status(401).json({
+                message: 'User account no longer exists'
+            });
+        }
+
+        req.user = {
+            id: user._id.toString(),
+            name: user.name,
+            email: user.email,
+            role: user.role
+        };
+
         next();
 
     } catch (error) {
+        if (error.name === 'JsonWebTokenError' ||
+            error.name === 'TokenExpiredError') {
+            return res.status(401).json({
+                message: 'Invalid or expired token'
+            });
+        }
 
-        return res.status(401).json({
-            message: 'Invalid or expired token'
+        console.error('Authentication error:', error.message);
+
+        return res.status(500).json({
+            message: 'Authentication error'
         });
     }
 }

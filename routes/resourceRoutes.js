@@ -1,18 +1,36 @@
-
 const express = require('express');
-const router = express.Router();
+const mongoose = require('mongoose');
 const path = require('path');
 const fs = require('fs');
+
+const router = express.Router();
 
 const authenticateUser = require('../middleware/authMiddleware');
 const authorizeRole = require('../middleware/authorizeRole');
 const upload = require('../middleware/uploadMiddleware');
 
-const resourceModel = require('../models/resourceModel');
-const courseModel = require('../models/courseModel');
-const enrollmentModel = require('../models/enrollmentModel');
+const Resource = require('../models/resourceModel');
+const Course = require('../models/courseModel');
+const Enrollment = require('../models/enrollmentModel');
 
-// POST: Instructor uploads a resource
+async function findDocument(Model, id) {
+    if (mongoose.isValidObjectId(id)) {
+        const document = await Model.findById(id);
+        if (document) return document;
+    }
+
+    if (/^\d+$/.test(id)) {
+        return Model.findOne({ legacyId: Number(id) });
+    }
+
+    return null;
+}
+
+function getFilePath(fileName) {
+    return path.join(__dirname, '..', 'uploads', path.basename(fileName));
+}
+
+// Instructor uploads a resource
 router.post(
     '/course/:courseId',
     authenticateUser,
@@ -20,18 +38,16 @@ router.post(
     upload.single('resource'),
     async (req, res) => {
         try {
-            const courseId = Number(req.params.courseId);
             const { title } = req.body;
 
-            if (!Number.isInteger(courseId) || courseId <= 0) {
+            if (
+                typeof title !== 'string' ||
+                !title.trim() ||
+                title.trim().length > 150
+            ) {
+                if (req.file) fs.unlink(getFilePath(req.file.filename), () => {});
                 return res.status(400).json({
-                    message: 'Invalid course ID'
-                });
-            }
-
-            if (!title || typeof title !== 'string' || !title.trim()) {
-                return res.status(400).json({
-                    message: 'Resource title is required'
+                    message: 'Resource title must contain 1 to 150 characters'
                 });
             }
 
@@ -41,139 +57,136 @@ router.post(
                 });
             }
 
-            const course = await courseModel.getCourseById(courseId);
+            const course = await findDocument(Course, req.params.courseId);
 
             if (!course) {
-                return res.status(404).json({
-                    message: 'Course not found'
-                });
+                fs.unlink(getFilePath(req.file.filename), () => {});
+                return res.status(404).json({ message: 'Course not found' });
             }
 
-            if (course.instructor_id !== req.user.id) {
+            if (String(course.instructorId) !== req.user.id) {
+                fs.unlink(getFilePath(req.file.filename), () => {});
                 return res.status(403).json({
                     message: 'You can only upload resources to your own courses'
                 });
             }
 
-            const resourceId = await resourceModel.addResource({
-                course_id: courseId,
-                instructor_id: req.user.id,
+            const resource = await Resource.create({
+                courseId: course._id,
+                instructorId: req.user.id,
                 title: title.trim(),
-                file_name: req.file.originalname,
-                file_path: req.file.filename
+                fileName: req.file.originalname,
+                filePath: req.file.filename
             });
 
             res.status(201).json({
                 message: 'Resource uploaded successfully',
                 resource: {
-                    id: resourceId,
-                    course_id: courseId,
-                    title: title.trim(),
-                    file_name: req.file.originalname
+                    id: resource._id.toString(),
+                    course_id: course._id.toString(),
+                    title: resource.title,
+                    file_name: resource.fileName
                 }
             });
-
         } catch (error) {
-            res.status(500).json({
-                message: 'Failed to upload resource',
-                error: error.message
-            });
+            if (req.file) fs.unlink(getFilePath(req.file.filename), () => {});
+            console.error(error);
+            res.status(500).json({ message: 'Failed to upload resource' });
         }
     }
 );
 
-// GET: Student views resources
+// Student, Instructor (own course), or Admin views resources
 router.get(
     '/course/:courseId',
     authenticateUser,
-    authorizeRole('Student'),
+    authorizeRole('Student', 'Instructor', 'Admin'),
     async (req, res) => {
         try {
-            const courseId = Number(req.params.courseId);
-
-            if (!Number.isInteger(courseId) || courseId <= 0) {
-                return res.status(400).json({
-                    message: 'Invalid course ID'
-                });
-            }
-
-            const course = await courseModel.getCourseById(courseId);
+            const course = await findDocument(Course, req.params.courseId);
 
             if (!course) {
-                return res.status(404).json({
-                    message: 'Course not found'
-                });
+                return res.status(404).json({ message: 'Course not found' });
             }
 
-            const enrollment = await enrollmentModel.checkEnrollment(
-                req.user.id,
-                courseId
-            );
+            if (req.user.role === 'Student') {
+                const enrollment = await Enrollment.findOne({
+                    studentId: req.user.id,
+                    courseId: course._id
+                });
 
-            if (!enrollment) {
+                if (!enrollment) {
+                    return res.status(403).json({
+                        message: 'Please enroll in this course to view resources'
+                    });
+                }
+            } else if (
+                req.user.role === 'Instructor' &&
+                String(course.instructorId) !== req.user.id
+            ) {
                 return res.status(403).json({
-                    message: 'Please enroll in this course to view resources'
+                    message: 'You can only view resources for your own courses'
                 });
             }
+            // Student must be enrolled; Instructors can view only their own courses
 
-            const resources = await resourceModel.getResourcesByCourse(courseId);
+            const resources = await Resource.find({ courseId: course._id })
+                .sort({ uploadedAt: -1 })
+                .lean();
 
-            res.status(200).json({
+            res.json({
                 message: 'Resources retrieved successfully',
-                course_id: courseId,
+                course_id: course._id.toString(),
                 total_resources: resources.length,
-                resources: resources
+                resources: resources.map(resource => ({
+                    id: resource._id.toString(),
+                    course_id: resource.courseId.toString(),
+                    title: resource.title,
+                    file_name: resource.fileName,
+                    uploaded_at: resource.uploadedAt
+                }))
             });
-
         } catch (error) {
-            res.status(500).json({
-                message: 'Failed to retrieve resources',
-                error: error.message
-            });
+            console.error(error);
+            res.status(500).json({ message: 'Failed to retrieve resources' });
         }
     }
 );
 
-// GET: Student downloads a resource
+// Student, Instructor (own course), or Admin downloads a resource
 router.get(
     '/download/:resourceId',
     authenticateUser,
-    authorizeRole('Student'),
+    authorizeRole('Student', 'Instructor', 'Admin'),
     async (req, res) => {
         try {
-            const resourceId = Number(req.params.resourceId);
-
-            if (!Number.isInteger(resourceId) || resourceId <= 0) {
-                return res.status(400).json({
-                    message: 'Invalid resource ID'
-                });
-            }
-
-            const resource = await resourceModel.getResourceById(resourceId);
+            const resource = await findDocument(Resource, req.params.resourceId);
 
             if (!resource) {
-                return res.status(404).json({
-                    message: 'Resource not found'
-                });
+                return res.status(404).json({ message: 'Resource not found' });
             }
 
-            const enrollment = await enrollmentModel.checkEnrollment(
-                req.user.id,
-                resource.course_id
-            );
-
-            if (!enrollment) {
-                return res.status(403).json({
-                    message: 'Please enroll in this course to download resources'
+            if (req.user.role === 'Student') {
+                const enrollment = await Enrollment.findOne({
+                    studentId: req.user.id,
+                    courseId: resource.courseId
                 });
+
+                if (!enrollment) {
+                    return res.status(403).json({
+                        message: 'Please enroll in this course to download resources'
+                    });
+                }
+            } else if (req.user.role === 'Instructor') {
+                const course = await Course.findById(resource.courseId);
+                if (!course || String(course.instructorId) !== req.user.id) {
+                    return res.status(403).json({
+                        message: 'You can only download resources from your own courses'
+                    });
+                }
             }
 
-            const filePath = path.join(
-                __dirname,
-                '..',
-                'uploads',
-                path.basename(resource.file_path)
-            );
+            const filePath = getFilePath(resource.filePath);
 
             if (!fs.existsSync(filePath)) {
                 return res.status(404).json({
@@ -181,79 +194,57 @@ router.get(
                 });
             }
 
-            res.download(filePath, resource.file_name, (error) => {
+            res.download(filePath, resource.fileName, error => {
                 if (error && !res.headersSent) {
                     res.status(500).json({
                         message: 'Failed to download resource'
                     });
                 }
             });
-
         } catch (error) {
-            res.status(500).json({
-                message: 'Failed to download resource',
-                error: error.message
-            });
+            console.error(error);
+            res.status(500).json({ message: 'Failed to download resource' });
         }
     }
 );
 
-// DELETE: Instructor deletes their own resource
+// Instructor or Admin deletes a resource
 router.delete(
     '/:resourceId',
     authenticateUser,
-    authorizeRole('Instructor'),
+    authorizeRole('Instructor', 'Admin'),
     async (req, res) => {
         try {
-            const resourceId = Number(req.params.resourceId);
-
-            if (!Number.isInteger(resourceId) || resourceId <= 0) {
-                return res.status(400).json({
-                    message: 'Invalid resource ID'
-                });
-            }
-
-            const resource = await resourceModel.getResourceById(resourceId);
+            const resource = await findDocument(Resource, req.params.resourceId);
 
             if (!resource) {
-                return res.status(404).json({
-                    message: 'Resource not found'
-                });
+                return res.status(404).json({ message: 'Resource not found' });
             }
 
-            const course = await courseModel.getCourseById(
-                resource.course_id
-            );
+            const course = await Course.findById(resource.courseId);
 
-            if (!course || course.instructor_id !== req.user.id) {
+            if (
+                req.user.role !== 'Admin' &&
+                (!course || String(course.instructorId) !== req.user.id)
+            ) {
                 return res.status(403).json({
                     message: 'You can only delete resources from your own courses'
                 });
             }
 
-            const filePath = path.join(
-                __dirname,
-                '..',
-                'uploads',
-                path.basename(resource.file_path)
-            );
+            const filePath = getFilePath(resource.filePath);
 
-            await resourceModel.deleteResourceById(resourceId);
+            await Resource.deleteOne({ _id: resource._id });
 
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
-            }
+            if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
 
-            res.status(200).json({
+            res.json({
                 message: 'Resource deleted successfully',
-                resource_id: resourceId
+                resource_id: resource._id.toString()
             });
-
         } catch (error) {
-            res.status(500).json({
-                message: 'Failed to delete resource',
-                error: error.message
-            });
+            console.error(error);
+            res.status(500).json({ message: 'Failed to delete resource' });
         }
     }
 );

@@ -2,57 +2,72 @@
 require('dotenv').config();
 
 const express = require('express');
-const app = express();
+const cors = require('cors');
+const path = require('path');
 
+const multer = require('multer');
+const connectDatabase = require('./config/database');
+const PlatformSetting = require('./models/platformModel');
+
+const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Database
-const { initializeDatabase } = require('./config/database');
+const allowedOrigins = (
+    process.env.CLIENT_URL || 'http://localhost:5173'
+).split(',').map(origin => origin.trim());
 
-// Import routes
-const courseRoutes = require('./courses');
-const authRoutes = require('./routes/authRoutes');
-const profileRoutes = require('./routes/profileRoutes');
-const instructorCourseRoutes = require('./routes/instructorCourseRoutes');
-const studentRoutes = require('./routes/studentRoutes');
-const lessonRoutes = require('./routes/lessonRoutes');
-const progressRoutes = require('./routes/progressRoutes');
-const resourceRoutes = require('./routes/resourceRoutes');
-const adminRoutes = require('./routes/adminRoutes');
+app.use(cors({
+    origin: allowedOrigins
+}));
 
-// Middleware: Parse incoming request bodies
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Home route
+// API routes
+app.use('/api/courses', require('./courses'));
+app.use('/api/auth', require('./routes/authRoutes'));
+app.use('/api/profile', require('./routes/profileRoutes'));
+app.use('/api/instructor/courses', require('./routes/instructorCourseRoutes'));
+app.use('/api/student', require('./routes/studentRoutes'));
+app.use('/api/lessons', require('./routes/lessonRoutes'));
+app.use('/api/progress', require('./routes/progressRoutes'));
+app.use('/api/resources', require('./routes/resourceRoutes'));
+app.use('/api/feedback', require('./routes/feedbackRoutes'));
+app.use('/api/admin', require('./routes/adminRoutes'));
+
+// Home
 app.get('/', (req, res) => {
     res.send('Welcome to SkillSphere Online Learning Platform');
 });
 
-// About route
-app.get('/about', (req, res) => {
-    res.json({
-        project: 'SkillSphere',
-        description: 'Online Learning Platform',
-        message: 'Learn, Grow and Succeed'
-    });
+// About / Platform info (public)
+app.get('/about', async (req, res) => {
+    try {
+        const setting = await PlatformSetting.findOne({ key: 'default' }).lean();
+        res.json({
+            project: setting?.projectName || 'SkillSphere',
+            description: setting?.description || 'Online Learning Platform',
+            message: setting?.tagline || 'Learn, Grow and Succeed',
+            supportEmail: setting?.supportEmail || 'support@skillsphere.edu',
+            announcement: setting?.announcement || '',
+            allowStudentRegistration: setting?.allowStudentRegistration ?? true
+        });
+    } catch {
+        res.json({
+            project: 'SkillSphere',
+            description: 'Online Learning Platform',
+            message: 'Learn, Grow and Succeed',
+            supportEmail: 'support@skillsphere.edu',
+            announcement: '',
+            allowStudentRegistration: true
+        });
+    }
 });
 
-// API routes
-app.use('/api/courses', courseRoutes);
-app.use('/api/auth', authRoutes);
-app.use('/api/profile', profileRoutes);
-app.use('/api/instructor/courses', instructorCourseRoutes);
-app.use('/api/student', studentRoutes);
-app.use('/api/lessons', lessonRoutes);
-app.use('/api/progress', progressRoutes);
-app.use('/api/resources', resourceRoutes);
-app.use('/api/admin', adminRoutes);
+// Public access to uploaded files is disabled.
+// Resource downloads will use the protected resource API.
 
-// Uploaded files are NOT publicly accessible.
-// Use the authenticated resource download API instead.
-
-// 404 route
+// 404 handler
 app.use((req, res) => {
     res.status(404).json({
         message: 'Route not found',
@@ -61,22 +76,45 @@ app.use((req, res) => {
     });
 });
 
-// Initialize database and start server
-initializeDatabase()
+// Global error handler
+app.use((err, req, res, next) => {
+    console.error('Server error:', err.message);
+
+    if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(400).json({
+                message: 'File is too large. Maximum allowed size is 10 MB.'
+            });
+        }
+        return res.status(400).json({
+            message: err.message || 'File upload error'
+        });
+    }
+
+    res.status(err.status || 500).json({
+        message: err.status ? err.message : 'Internal server error'
+    });
+});
+
+// Connect MongoDB before starting server
+connectDatabase()
     .then(() => {
         app.listen(PORT, () => {
             console.log('------------------------------------');
             console.log('SkillSphere Server Started');
             console.log(`Server URL: http://localhost:${PORT}`);
+            console.log('Database: MongoDB Atlas');
             console.log('Student API: /api/student');
             console.log('Instructor API: /api/instructor/courses');
             console.log('Lesson API: /api/lessons');
             console.log('Progress API: /api/progress');
             console.log('Resource API: /api/resources');
+            console.log('Feedback API: /api/feedback');
             console.log('Admin API: /api/admin');
             console.log('------------------------------------');
         });
     })
-    .catch((error) => {
-        console.error('Database initialization failed:', error.message);
+    .catch(() => {
+        console.error('Server startup stopped because MongoDB is unavailable.');
+        process.exit(1);
     });

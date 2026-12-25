@@ -1,131 +1,166 @@
 
 const express = require('express');
+const mongoose = require('mongoose');
+
 const router = express.Router();
+
+const Lesson = require('../models/lessonModel');
+const Progress = require('../models/progressModel');
+const Enrollment = require('../models/enrollmentModel');
+const { recordStudyActivity } = require('../utils/streak');
 
 const authenticateUser = require('../middleware/authMiddleware');
 const authorizeRole = require('../middleware/authorizeRole');
 
-const progressModel = require('../models/progressModel');
-const lessonModel = require('../models/lessonModel');
-const enrollmentModel = require('../models/enrollmentModel');
+router.use(authenticateUser);
+router.use(authorizeRole('Student'));
+
+// Helper: Find lesson using MongoDB ID or old SQLite ID
+async function findLesson(lessonId) {
+    if (mongoose.isValidObjectId(lessonId)) {
+        const lesson = await Lesson.findById(lessonId);
+        if (lesson) return lesson;
+    }
+
+    if (/^\d+$/.test(lessonId)) {
+        return Lesson.findOne({ legacyId: Number(lessonId) });
+    }
+
+    return null;
+}
 
 // POST: Mark a lesson as completed
-router.post(
-    '/complete/:lessonId',
-    authenticateUser,
-    authorizeRole('Student'),
-    async (req, res) => {
-        try {
-            const lessonId = Number(req.params.lessonId);
+router.post('/complete/:lessonId', async (req, res) => {
+    try {
+        const lesson = await findLesson(req.params.lessonId);
 
-            if (!Number.isInteger(lessonId) || lessonId <= 0) {
-                return res.status(400).json({
-                    message: 'Invalid lesson ID'
-                });
-            }
-
-            const lesson = await lessonModel.getLessonById(lessonId);
-
-            if (!lesson) {
-                return res.status(404).json({
-                    message: 'Lesson not found'
-                });
-            }
-
-            const enrollment = await enrollmentModel.checkEnrollment(
-                req.user.id,
-                lesson.course_id
-            );
-
-            if (!enrollment) {
-                return res.status(403).json({
-                    message: 'Please enroll in this course first'
-                });
-            }
-
-            await progressModel.markLessonCompleted(
-                req.user.id,
-                lessonId
-            );
-
-            res.status(201).json({
-                message: 'Lesson marked as completed successfully',
-                lesson_id: lessonId
-            });
-
-        } catch (error) {
-            if (error.message.includes('UNIQUE constraint failed')) {
-                return res.status(409).json({
-                    message: 'You have already completed this lesson'
-                });
-            }
-
-            res.status(500).json({
-                message: 'Failed to mark lesson as completed',
-                error: error.message
+        if (!lesson) {
+            return res.status(404).json({
+                message: 'Lesson not found'
             });
         }
-    }
-);
 
-// GET: View student learning progress
-router.get(
-    '/course/:courseId',
-    authenticateUser,
-    authorizeRole('Student'),
-    async (req, res) => {
-        try {
-            const courseId = Number(req.params.courseId);
+        const enrollment = await Enrollment.findOne({
+            studentId: req.user.id,
+            courseId: lesson.courseId
+        });
 
-            if (!Number.isInteger(courseId) || courseId <= 0) {
-                return res.status(400).json({
-                    message: 'Invalid course ID'
-                });
-            }
-
-            const enrollment = await enrollmentModel.checkEnrollment(
-                req.user.id,
-                courseId
-            );
-
-            if (!enrollment) {
-                return res.status(403).json({
-                    message: 'Please enroll in this course first'
-                });
-            }
-
-            const lessons = await progressModel.getStudentProgress(
-                req.user.id,
-                courseId
-            );
-
-            const totalLessons = lessons.length;
-
-            const completedLessons = lessons.filter(
-                lesson => lesson.completed === 1
-            ).length;
-
-            const percentage = totalLessons === 0
-                ? 0
-                : Math.round((completedLessons / totalLessons) * 100);
-
-            res.status(200).json({
-                message: 'Learning progress retrieved successfully',
-                course_id: courseId,
-                total_lessons: totalLessons,
-                completed_lessons: completedLessons,
-                pending_lessons: totalLessons - completedLessons,
-                completion_percentage: percentage,
-                lessons: lessons
-            });
-
-        } catch (error) {
-            res.status(500).json({
-                message: 'Failed to retrieve learning progress',
-                error: error.message
+        if (!enrollment) {
+            return res.status(403).json({
+                message: 'Enroll in this course before completing lessons'
             });
         }
+
+        const existingProgress = await Progress.findOne({
+            studentId: req.user.id,
+            lessonId: lesson._id
+        });
+
+        if (existingProgress) {
+            return res.json({
+                message: 'Lesson is already marked as completed',
+                progress: existingProgress
+            });
+        }
+
+        const progress = await Progress.create({
+            studentId: req.user.id,
+            lessonId: lesson._id
+        });
+
+        const streak = await recordStudyActivity(req.user.id);
+
+        res.status(201).json({
+            message: 'Lesson marked as completed',
+            progress,
+            streak
+        });
+
+    } catch (error) {
+        if (error.code === 11000) {
+            return res.status(409).json({
+                message: 'Lesson is already completed'
+            });
+        }
+
+        console.error('Complete lesson error:', error.message);
+        res.status(500).json({
+            message: 'Error updating lesson progress'
+        });
     }
-);
+});
+
+// GET: View progress for a course
+router.get('/course/:courseId', async (req, res) => {
+    try {
+        const courseId = req.params.courseId;
+
+        const Lesson = require('../models/lessonModel');
+        const Course = require('../models/courseModel');
+
+        let course = null;
+
+        if (mongoose.isValidObjectId(courseId)) {
+            course = await Course.findById(courseId);
+        }
+
+        if (!course && /^\d+$/.test(courseId)) {
+            course = await Course.findOne({
+                legacyId: Number(courseId)
+            });
+        }
+
+        if (!course) {
+            return res.status(404).json({
+                message: 'Course not found'
+            });
+        }
+
+        const enrollment = await Enrollment.findOne({
+            studentId: req.user.id,
+            courseId: course._id
+        });
+
+        if (!enrollment) {
+            return res.status(403).json({
+                message: 'You are not enrolled in this course'
+            });
+        }
+
+        const lessons = await Lesson.find({
+            courseId: course._id
+        }).sort({ lessonOrder: 1 }).lean();
+
+        const progress = await Progress.find({
+            studentId: req.user.id,
+            lessonId: { $in: lessons.map(lesson => lesson._id) }
+        }).lean();
+
+        const completedIds = new Set(
+            progress.map(item => item.lessonId.toString())
+        );
+
+        res.json({
+            courseId: course._id.toString(),
+            totalLessons: lessons.length,
+            completedLessons: progress.length,
+            progressPercentage: lessons.length
+                ? Math.round((progress.length / lessons.length) * 100)
+                : 0,
+            lessons: lessons.map(lesson => ({
+                id: lesson._id.toString(),
+                title: lesson.title,
+                lessonOrder: lesson.lessonOrder,
+                completed: completedIds.has(lesson._id.toString())
+            }))
+        });
+
+    } catch (error) {
+        console.error('Fetch progress error:', error.message);
+        res.status(500).json({
+            message: 'Error fetching progress'
+        });
+    }
+});
 
 module.exports = router;
