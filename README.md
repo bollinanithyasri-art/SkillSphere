@@ -193,16 +193,15 @@ It provides an organized learning environment with course management, secure aut
 
 ---
 
-## 👩‍💻 Developer
+## 👥 Development Team
 
-**B. Nithya Sri**
-
-B.Tech – Computer Science and Engineering (AIDE)
-
-Aurora Deemed To Be University
+**Learning Group – 2**
 
 **Project Name:** SkillSphere – Online Learning Platform
 
+**Department:** Computer Science and Engineering (AIDE)
+
+**Institution:** Aurora Deemed To Be University
 ---
 
 ## ❤️ Acknowledgement
